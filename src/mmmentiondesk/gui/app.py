@@ -107,45 +107,43 @@ class App:
         self.btn_fetch = ttk.Button(f2, text="サーバーから取得", command=self.fetch, state="disabled")
         self.btn_fetch.pack(side="left")
         ttk.Button(f2, text="表示更新", command=self.refresh).pack(side="left", padx=4)
-        self.v_hidden = tk.BooleanVar()
-        ttk.Checkbutton(f2, text="非表示も表示", variable=self.v_hidden,
-                        command=self.refresh).pack(side="left", padx=10)
-        ttk.Label(f2, text="状態").pack(side="left")
-        self.v_filter = tk.StringVar(value="すべて")
-        cb = ttk.Combobox(f2, textvariable=self.v_filter, values=["すべて"] + STATUSES,
-                          width=8, state="readonly")
-        cb.pack(side="left")
-        cb.bind("<<ComboboxSelected>>", lambda e: self.refresh())
         self.v_msg = tk.StringVar(value="未ログイン")
         ttk.Label(f2, textvariable=self.v_msg).pack(side="left", padx=10)
 
-        cols = ("created", "channel", "sender", "status", "message")
-        heads = ["日時", "チャンネル", "送信者", "状態", "本文"]
-        widths = [120, 150, 100, 70, 600]
-        self.tree = ttk.Treeview(r, columns=cols, show="headings", selectmode="browse")
+        f3 = ttk.Frame(r, padding=4)
+        f3.pack(fill="x")
+        ttk.Label(f3, text="選択した行を").pack(side="left")
+        ttk.Button(f3, text="非表示にする", command=lambda: self.set_hidden(True)).pack(side="left", padx=2)
+        ttk.Button(f3, text="表示に戻す", command=lambda: self.set_hidden(False)).pack(side="left", padx=2)
+        self.v_hidden = tk.BooleanVar()
+        ttk.Checkbutton(f3, text="非表示も表示", variable=self.v_hidden,
+                        command=self.refresh).pack(side="left", padx=10)
+        ttk.Label(f3, text="ステータス").pack(side="left")
+        self.v_filter = tk.StringVar(value="すべて")
+        cb = ttk.Combobox(f3, textvariable=self.v_filter, values=["すべて"] + STATUSES,
+                          width=8, state="readonly")
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        ttk.Label(f3, foreground="gray",
+                  text="※ Ctrl/Shift+クリックで複数選択　ステータス・メモ列はダブルクリックで編集"
+                       "　他の列はダブルクリックでブラウザ").pack(side="left", padx=10)
+
+        cols = ("created", "channel", "sender", "status", "memo", "message")
+        heads = ["日時", "チャンネル", "送信者", "ステータス", "メモ", "本文"]
+        widths = [120, 140, 100, 80, 200, 480]
+        self.cols = cols
+        self.tree = ttk.Treeview(r, columns=cols, show="headings", selectmode="extended")
         for c, t, w in zip(cols, heads, widths):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, stretch=(c == "message"))
         self.tree.tag_configure("hidden", foreground="gray")
         self.tree.pack(fill="both", expand=True, padx=4)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
-        self.tree.bind("<Double-1>", lambda e: self.open_link())
+        self.tree.bind("<Double-1>", self.on_double)
+        self.editor: tk.Widget | None = None
 
         self.txt = tk.Text(r, height=6, wrap="word")
         self.txt.pack(fill="x", padx=4, pady=4)
-
-        f4 = ttk.Frame(r, padding=4)
-        f4.pack(fill="x")
-        self.v_status, self.v_memo = tk.StringVar(value=STATUSES[0]), tk.StringVar()
-        ttk.Label(f4, text="状態").pack(side="left")
-        ttk.Combobox(f4, textvariable=self.v_status, values=STATUSES, width=8,
-                     state="readonly").pack(side="left")
-        ttk.Label(f4, text="メモ").pack(side="left", padx=(6, 0))
-        ttk.Entry(f4, textvariable=self.v_memo, width=50).pack(side="left")
-        ttk.Button(f4, text="保存", command=self.save_status).pack(side="left", padx=4)
-        self.btn_hide = ttk.Button(f4, text="非表示にする", command=self.toggle_hidden)
-        self.btn_hide.pack(side="left")
-        ttk.Button(f4, text="ブラウザで開く", command=self.open_link).pack(side="left", padx=4)
 
     # ---- 共通 ----
     def run_bg(self, fn, done):
@@ -260,18 +258,20 @@ class App:
         self.run_bg(load, done)
 
     def render(self, ids: list[str]):
-        sel = self.selected()
+        self.close_editor()
+        sel = [s for s in self.tree.selection()]
         self.tree.delete(*self.tree.get_children())
         for pid in ids:
             it = self.store.items[pid]
             created = datetime.fromtimestamp(it["create_at"] / 1000).strftime("%Y-%m-%d %H:%M")
             self.tree.insert("", "end", iid=pid, tags=("hidden",) if it["hidden"] else (),
                              values=(created, self.channels.get(it["channel_id"], ""),
-                                     self.sender(pid), it["status"],
+                                     self.sender(pid), it["status"], it["memo"],
                                      self.body(pid).replace("\n", " ")[:150]))
         self.shown = ids
-        if sel and self.tree.exists(sel):
-            self.tree.selection_set(sel)
+        keep = [s for s in sel if self.tree.exists(s)]
+        if keep:
+            self.tree.selection_set(keep)
 
     def body(self, pid: str) -> str:
         if pid not in self.posts:
@@ -283,37 +283,87 @@ class App:
         p = self.posts.get(pid)
         return self.users.get(p["user_id"], "") if p else ""
 
-    def selected(self) -> str | None:
-        s = self.tree.selection()
-        return s[0] if s else None
-
     def on_select(self, _=None):
-        pid = self.selected()
-        if not pid:
-            return
-        it = self.store.items[pid]
+        sel = self.tree.selection()
         self.txt.delete("1.0", "end")
-        self.txt.insert("end", f"[{self.channels.get(it['channel_id'], '')}] {self.sender(pid)}\n\n"
-                               f"{self.body(pid)}")
-        self.v_status.set(it["status"])
-        self.v_memo.set(it["memo"])
-        self.btn_hide.config(text="表示に戻す" if it["hidden"] else "非表示にする")
+        if len(sel) == 1:
+            pid = sel[0]
+            it = self.store.items[pid]
+            self.txt.insert("end", f"[{self.channels.get(it['channel_id'], '')}] "
+                                   f"{self.sender(pid)}\n\n{self.body(pid)}")
+        elif sel:
+            self.txt.insert("end", f"{len(sel)} 件を選択中")
 
-    # ---- ステータス ----
-    def save_status(self):
-        if pid := self.selected():
-            self.store.update(pid, status=self.v_status.get(), memo=self.v_memo.get())
-            self.store.save()
-            self.refresh()
+    # ---- ダブルクリック: 編集 or ブラウザ ----
+    def on_double(self, e):
+        if self.tree.identify_region(e.x, e.y) != "cell":
+            return
+        pid = self.tree.identify_row(e.y)
+        col_id = self.tree.identify_column(e.x)          # 例: "#4"
+        col = self.cols[int(col_id[1:]) - 1]
+        if col == "status":
+            self.edit_status(pid, col_id)
+        elif col == "memo":
+            self.edit_memo(pid, col_id)
+        else:
+            self.open_link(pid)
 
-    def toggle_hidden(self):
-        if pid := self.selected():
-            self.store.update(pid, hidden=not self.store.items[pid]["hidden"])
-            self.store.save()
-            self.refresh()
+    def close_editor(self):
+        if self.editor is not None:
+            self.editor.destroy()
+            self.editor = None
 
-    def open_link(self):
-        pid = self.selected()
+    def edit_status(self, pid: str, col_id: str):
+        x, y, w, h = self.tree.bbox(pid, col_id)
+        menu = tk.Menu(self.tree, tearoff=False)
+        for st in STATUSES:
+            menu.add_command(label=st, command=lambda st=st: self.commit(pid, status=st))
+        menu.tk_popup(self.tree.winfo_rootx() + x, self.tree.winfo_rooty() + y + h)
+
+    def edit_memo(self, pid: str, col_id: str):
+        self.close_editor()
+        x, y, w, h = self.tree.bbox(pid, col_id)
+        ent = ttk.Entry(self.tree)
+        ent.insert(0, self.store.items[pid]["memo"])
+        ent.select_range(0, "end")
+        ent.place(x=x, y=y, width=max(w, 200), height=h)
+        ent.focus_set()
+        done = {"v": False}
+
+        def save(_=None):
+            if not done["v"]:
+                done["v"] = True
+                val = ent.get()
+                self.close_editor()
+                if val != self.store.items[pid]["memo"]:
+                    self.commit(pid, memo=val)
+
+        def cancel(_=None):
+            done["v"] = True
+            self.close_editor()
+
+        ent.bind("<Return>", save)
+        ent.bind("<FocusOut>", save)
+        ent.bind("<Escape>", cancel)
+        self.editor = ent
+
+    def commit(self, pid: str, **chg):
+        self.store.update(pid, **chg)
+        self.store.save()
+        self.refresh()
+
+    # ---- 非表示（複数選択対応） ----
+    def set_hidden(self, hidden: bool):
+        sel = [p for p in self.tree.selection() if self.store.items[p]["hidden"] != hidden]
+        if not sel:
+            return
+        for pid in sel:
+            self.store.update(pid, hidden=hidden)
+        self.store.save()
+        self.v_msg.set(f"{len(sel)} 件を{'非表示に' if hidden else '表示に戻'}しました")
+        self.refresh()
+
+    def open_link(self, pid: str):
         if not pid:
             return
         if not self.client:
@@ -351,7 +401,7 @@ class App:
             return
         with open(path, "w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["post_id", "日時", "チャンネル", "送信者", "状態", "メモ", "本文"])
+            w.writerow(["post_id", "日時", "チャンネル", "送信者", "ステータス", "メモ", "本文"])
             for pid in self.shown:
                 it = self.store.items[pid]
                 w.writerow([pid,
