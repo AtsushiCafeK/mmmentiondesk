@@ -3,7 +3,7 @@ name = "mmmentiondesk"
 version = "0.1.0"
 description = ""
 authors = [
-    {name = "Atsushi",email = "atsushi.shindo@it-libero.jp"}
+    {name = "IT-Libero"}
 ]
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

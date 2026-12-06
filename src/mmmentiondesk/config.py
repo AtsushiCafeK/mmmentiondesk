@@ -9,8 +9,8 @@ except PackageNotFoundError:
     APP_VERSION = "dev"
 
 # ヘルプに表示する情報（自分の環境に合わせて書き換える）
-AUTHOR = "Atsushi Shindo"
-GITHUB_URL = "https://github.com/<ユーザー名>/MMMentionDesk"
+AUTHOR = "IT Libero"
+GITHUB_URL = "https://github.com/AtsushiCafeK/mmmentiondesk"
 LICENSE = "MIT License"
 
 APP_DIR = Path.home() / "mm_mentions"
