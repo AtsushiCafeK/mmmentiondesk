@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import crypto
-from .config import MIN_PASSWORD_LEN, STATUSES
+from .config import DEFAULT_SETTINGS, MIN_PASSWORD_LEN, PRIORITIES, STATUSES
 
 
 class Store:
@@ -13,7 +13,8 @@ class Store:
         self.path = Path(path)
         self._key: bytes | None = None
         self._salt: bytes | None = None
-        self.data: dict = {"server_url": "", "username": "", "items": {}}
+        self.data: dict = {"server_url": "", "username": "", "items": {},
+                           "settings": dict(DEFAULT_SETTINGS)}
 
     # ---- 開く・作る・保存 ----
     def exists(self) -> bool:
@@ -32,6 +33,15 @@ class Store:
         key = crypto.derive_key(password, salt)
         self.data = json.loads(crypto.decrypt(key, blob))  # 違えば DecryptError
         self._key, self._salt = key, salt
+        for it in self.items.values():          # 旧データ（優先度なし）への対応
+            it.setdefault("priority", "")
+        st = self.data.setdefault("settings", {})  # 旧データ（設定なし）への対応
+        for k, v in DEFAULT_SETTINGS.items():
+            st.setdefault(k, v)
+
+    @property
+    def settings(self) -> dict:
+        return self.data["settings"]
 
     def save(self) -> None:
         raw = json.dumps(self.data, ensure_ascii=False).encode("utf-8")
@@ -59,23 +69,28 @@ class Store:
             return False
         self.items[post_id] = {
             "team_id": team_id, "channel_id": channel_id, "create_at": create_at,
-            "status": STATUSES[0], "hidden": False, "memo": "", "history": [],
+            "status": STATUSES[0], "priority": "", "hidden": False, "memo": "", "history": [],
         }
         return True
 
-    def update(self, post_id: str, *, status=None, memo=None, hidden=None) -> None:
+    def update(self, post_id: str, *, status=None, priority=None, memo=None, hidden=None) -> None:
         it = self.items[post_id]
         if status is not None:
             if status not in STATUSES:
                 raise ValueError(f"不明なステータス: {status}")
             it["status"] = status
+        if priority is not None:
+            if priority not in PRIORITIES:
+                raise ValueError(f"不明な優先度: {priority}")
+            it["priority"] = priority
         if memo is not None:
             it["memo"] = memo
         if hidden is not None:
             it["hidden"] = bool(hidden)
         it["history"].append({
             "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "status": it["status"], "memo": it["memo"], "hidden": it["hidden"],
+            "status": it["status"], "priority": it["priority"],
+            "memo": it["memo"], "hidden": it["hidden"],
         })
 
     def query(self, from_ms: int, to_ms: int, *, include_hidden=False, status=None) -> list[str]:

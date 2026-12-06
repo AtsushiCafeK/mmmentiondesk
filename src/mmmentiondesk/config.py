@@ -1,13 +1,29 @@
 """アプリ全体で使う定数"""
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 APP_NAME = "MMMentionDesk"
+try:
+    APP_VERSION = version("mmmentiondesk")
+except PackageNotFoundError:
+    APP_VERSION = "dev"
+
+# ヘルプに表示する情報（自分の環境に合わせて書き換える）
+AUTHOR = "Atsushi Shindo"
+GITHUB_URL = "https://github.com/<ユーザー名>/MMMentionDesk"
+LICENSE = "MIT License"
+
 APP_DIR = Path.home() / "mm_mentions"
 DATA_FILE = APP_DIR / "mentiondesk.dat"
 CA_BUNDLE = APP_DIR / "server.pem"  # 置いてあれば、この証明書を信頼する
 
 STATUSES = ["未対応", "対応中", "完了", "保留"]
+PRIORITIES = ["", "高", "中", "低"]  # "" は未設定
 MIN_PASSWORD_LEN = 12
+
+# 無操作時の自動処理（設定画面で変更できる）
+IDLE_ACTIONS = {"lock": "ログアウトしてロック", "logout": "ログアウトのみ"}
+DEFAULT_SETTINGS = {"idle_minutes": 15, "idle_action": "lock"}  # 0分 = 無効
 TZ_OFFSET_SEC = 9 * 3600  # JST
 
 # scrypt のパラメータ（設計書 §8.3）
