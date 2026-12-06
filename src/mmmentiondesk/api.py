@@ -16,11 +16,13 @@ class SessionExpired(ApiError):
 
 
 class MMClient:
-    def __init__(self, server_url: str):
+    def __init__(self, server_url: str, ca_bundle: str | None = None):
         self.url = server_url.rstrip("/")
         if not self.url.startswith("https://"):
             raise ApiError("サーバURLは https:// で始めてください")
         self.s = requests.Session()
+        if ca_bundle:
+            self.s.verify = str(ca_bundle)  # 自己署名証明書などを信頼する
         self.me: dict | None = None
         self._channels: dict[str, str] = {}
         self._users: dict[str, str] = {}
