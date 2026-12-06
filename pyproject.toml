@@ -1,0 +1,26 @@
+[project]
+name = "mmmentiondesk"
+version = "0.1.0"
+description = ""
+authors = [
+    {name = "Atsushi",email = "atsushi.shindo@it-libero.jp"}
+]
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "requests (>=2.34.2,<3.0.0)",
+    "cryptography (>=51.0.1,<52.0.0)"
+]
+
+[tool.poetry]
+packages = [{include = "mmmentiondesk", from = "src"}]
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[dependency-groups]
+dev = [
+    "pyinstaller (>=6.22.3,<7.0.0)",
+    "pytest (>=9.2.0,<10.0.0)"
+]
