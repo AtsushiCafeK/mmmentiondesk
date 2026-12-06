@@ -221,5 +221,5 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml*.pem
-.pem
-.dat
+*.pem
+*.dat
