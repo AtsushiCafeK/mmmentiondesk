@@ -151,7 +151,7 @@ class App:
         cb.pack(side="left")
         cb.bind("<<ComboboxSelected>>", lambda e: self.refresh())
         ttk.Label(f3, foreground="gray",
-                  text="※ 行: Ctrl/Shift+クリックで複数選択　優先度・ステータス・メモ列はダブルクリックで編集"
+                  text="※ 行: Ctrl/Shift+クリックで複数選択　優先度・ステータス・メモ列はダブルクリックで編集、他の列は投稿を開く"
                        "　見出し: クリックで並べ替え、Shift+クリックで並べ替え条件を追加"
                   ).pack(side="left", padx=10)
 
@@ -525,7 +525,23 @@ class App:
         except ApiError as e:
             self.handle_error("ブラウザで開く", e)
             return
-        webbrowser.open(f"{self.client.url}/{self.teams[tid]}/pl/{pid}")
+        url = f"{self.client.url}/{self.teams[tid]}/pl/{pid}"
+        if self.store.settings.get("open_with") == "desktop":
+            # デスクトップアプリのディープリンク（https:// を mattermost:// に置き換える）
+            url = "mattermost://" + url.split("://", 1)[1]
+            try:
+                if sys.platform == "win32":
+                    os.startfile(url)  # noqa: S606
+                else:
+                    webbrowser.open(url)
+            except OSError:
+                messagebox.showerror(
+                    "デスクトップアプリで開く",
+                    "Mattermost デスクトップアプリを起動できませんでした。\n"
+                    "インストールされているか確認するか、設定でブラウザに切り替えてください。",
+                    parent=self.root)
+            return
+        webbrowser.open(url)
 
     # ---- 無操作タイムアウト ----
     def touch(self, _=None):

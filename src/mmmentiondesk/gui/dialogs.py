@@ -2,7 +2,7 @@
 import tkinter as tk
 from tkinter import ttk
 
-from ..config import IDLE_ACTIONS, MIN_PASSWORD_LEN
+from ..config import IDLE_ACTIONS, MIN_PASSWORD_LEN, OPEN_WITH
 
 
 class PasswordDialog(tk.Toplevel):
@@ -88,11 +88,23 @@ class SettingsDialog(tk.Toplevel):
             "Mattermost側のセッション期限は、この設定とは別にサーバーの設定に従います。")
         ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(10, 0))
 
+        ttk.Separator(f).grid(row=4, column=0, columnspan=3, sticky="ew", pady=10)
+        ttk.Label(f, text="投稿を開くアプリ", font=("", 10, "bold")).grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        self.v_open = tk.StringVar(value=settings.get("open_with", "browser"))
+        ob = ttk.Frame(f)
+        ob.grid(row=6, column=0, columnspan=3, sticky="w", padx=(12, 0))
+        for key, label in OPEN_WITH.items():
+            ttk.Radiobutton(ob, text=label, value=key, variable=self.v_open).pack(anchor="w")
+        ttk.Label(f, foreground="gray", wraplength=360, justify="left", text=(
+            "デスクトップアプリを選ぶ場合は、同じサーバーをデスクトップアプリに登録しておいてください。")
+        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
         self.v_err = tk.StringVar()
         ttk.Label(f, textvariable=self.v_err, foreground="red").grid(
-            row=4, column=0, columnspan=3, sticky="w")
+            row=8, column=0, columnspan=3, sticky="w")
         b = ttk.Frame(f)
-        b.grid(row=5, column=0, columnspan=3, pady=(8, 0))
+        b.grid(row=9, column=0, columnspan=3, pady=(8, 0))
         ttk.Button(b, text="OK", command=self._ok).pack(side="left", padx=4)
         ttk.Button(b, text="キャンセル", command=self.destroy).pack(side="left")
         self.bind("<Escape>", lambda e: self.destroy())
@@ -106,7 +118,8 @@ class SettingsDialog(tk.Toplevel):
         except ValueError:
             self.v_err.set("0〜480の整数で入力してください")
             return
-        self.result = {"idle_minutes": m, "idle_action": self.v_act.get()}
+        self.result = {"idle_minutes": m, "idle_action": self.v_act.get(),
+                       "open_with": self.v_open.get()}
         self.destroy()
 
     def show(self) -> dict | None:

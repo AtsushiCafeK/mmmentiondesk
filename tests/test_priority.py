@@ -50,7 +50,7 @@ def test_settings_default_and_save(tmp_path):
     s.save()
     s2 = Store(f)
     s2.open(PW)
-    assert s2.settings == {"idle_minutes": 30, "idle_action": "lock"}
+    assert s2.settings == {"idle_minutes": 30, "idle_action": "lock", "open_with": "browser"}
 
 
 def test_old_data_without_settings(tmp_path):

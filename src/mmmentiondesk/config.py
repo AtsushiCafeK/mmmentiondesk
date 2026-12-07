@@ -9,8 +9,8 @@ except PackageNotFoundError:
     APP_VERSION = "dev"
 
 # ヘルプに表示する情報（自分の環境に合わせて書き換える）
-AUTHOR = "IT Libero"
-GITHUB_URL = "https://github.com/AtsushiCafeK/mmmentiondesk"
+AUTHOR = "Atsushi Shindo"
+GITHUB_URL = "https://github.com/<ユーザー名>/MMMentionDesk"
 LICENSE = "MIT License"
 
 APP_DIR = Path.home() / "mm_mentions"
@@ -23,7 +23,10 @@ MIN_PASSWORD_LEN = 12
 
 # 無操作時の自動処理（設定画面で変更できる）
 IDLE_ACTIONS = {"lock": "ログアウトしてロック", "logout": "ログアウトのみ"}
-DEFAULT_SETTINGS = {"idle_minutes": 15, "idle_action": "lock"}  # 0分 = 無効
+# 投稿を開くアプリ
+OPEN_WITH = {"browser": "ブラウザ", "desktop": "Mattermost デスクトップアプリ"}
+DEFAULT_SETTINGS = {"idle_minutes": 15, "idle_action": "lock",  # 0分 = 無効
+                    "open_with": "browser"}
 TZ_OFFSET_SEC = 9 * 3600  # JST
 
 # scrypt のパラメータ（設計書 §8.3）
