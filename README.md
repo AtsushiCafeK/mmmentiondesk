@@ -14,7 +14,7 @@ Mattermost で自分宛てにメンションされた投稿を一覧にし、優
 - 一覧の中で、優先度・ステータス・メモを直接入力する
 - 不要な投稿を非表示にする（複数選択も可能）。非表示にした投稿は表示に戻せます
 - 列ごとの並べ替え（複数の条件を組み合わせ可能）、ステータスでの絞り込み
-- 投稿をブラウザで開く
+- 投稿をブラウザまたは Mattermost デスクトップアプリで開く（設定で切り替え）
 - 操作のない時間が続いたときの、自動ログアウトとロック
 - CSV への書き出し（任意）
 
@@ -27,6 +27,18 @@ Mattermost で自分宛てにメンションされた投稿を一覧にし、優
 - 開発・実行する場合：Python 3.12、Poetry
 
 ## インストール
+
+### exe 版（Python 不要）
+[Releases](https://github.com/AtsushiCafeK/mmmentiondesk/releases) から `MMMentionDesk.exe` をダウンロードします。
+
+- ダウンロードしたら、Releases に記載の SHA256 ハッシュ値と一致するか確認してください
+  ```powershell
+  Get-FileHash .\MMMentionDesk.exe -Algorithm SHA256
+  ```
+- 署名していない exe のため、初回の起動時に「Windows によって PC が保護されました」と表示されます。「詳細情報 → 実行」で起動できます
+- 正規の配布元は上記の Releases だけです。ほかの場所から入手した exe は使わないでください
+
+### ソースから実行する場合
 
 ```powershell
 git clone https://github.com/AtsushiCafeK/mmmentiondesk.git
@@ -46,11 +58,21 @@ Move-Item server.pem "$HOME\mm_mentions\server.pem"
 
 `server.pem` は環境ごとに違うファイルなので、リポジトリにはコミットしないでください。
 
-## 起動
+ブラウザや Mattermost デスクトップアプリでも証明書の警告を出さないようにするには、Windows に登録します（自分のユーザーだけに登録、管理者権限は不要）。
 
 ```powershell
-poetry run python -m mmmentiondesk
+Import-Certificate -FilePath "$HOME\mm_mentions\server.pem" -CertStoreLocation Cert:\CurrentUser\Root
 ```
+
+不要になったときは、`certmgr.msc` の「信頼されたルート証明機関 → 証明書」から削除できます。
+
+## 起動
+
+- exe 版：`MMMentionDesk.exe` をダブルクリック
+- ソースから：
+  ```powershell
+  poetry run python -m mmmentiondesk
+  ```
 
 ## 使い方
 
@@ -75,7 +97,7 @@ poetry run python -m mmmentiondesk
 |---|---|
 | 優先度・ステータスの変更 | その列をダブルクリックして選ぶ |
 | メモの入力 | メモ列をダブルクリックして入力し、Enter で確定（Esc で取り消し） |
-| ブラウザで開く | 上記以外の列をダブルクリック |
+| 投稿を開く | 上記以外の列をダブルクリック（ブラウザかデスクトップアプリかは設定で選ぶ） |
 | 複数選択 | Ctrl+クリック（1 件ずつ）、Shift+クリック（範囲） |
 | 非表示・表示に戻す | 行を選んで「非表示にする」「表示に戻す」を押す |
 | 非表示の投稿も見る | 「非表示も表示」にチェックを入れる |
@@ -87,11 +109,26 @@ poetry run python -m mmmentiondesk
 
 | メニュー | 内容 |
 |---|---|
-| ファイル → 設定… | 無操作タイムアウトの時間（0〜480 分、0 で無効）と、そのときの処理（ログアウトしてロック／ログアウトのみ） |
+| ファイル → 設定… | 無操作タイムアウトと、投稿を開くアプリの設定（下記） |
 | ファイル → 今すぐロック | 席を外すときに使います |
 | ファイル → アプリ用パスワードの変更 | データを新しいパスワードで暗号化し直します |
 | ファイル → CSV に書き出し | 表示中の一覧を書き出します（**暗号化されません**） |
 | ヘルプ | バージョン・作成者・ライセンス・データの保存場所・暗号化方式の表示、データフォルダを開く |
+
+### 6. 設定
+
+「ファイル → 設定…」で変更します。設定はデータファイルの中に暗号化して保存されます。
+
+| 項目 | 選択肢 | 初期値 |
+|---|---|---|
+| 無操作タイムアウト | 0〜480 分（0 で無効） | 15 分 |
+| タイムアウト時の処理 | ログアウトしてロック／ログアウトのみ | ログアウトしてロック |
+| 投稿を開くアプリ | ブラウザ／Mattermost デスクトップアプリ | ブラウザ |
+
+- **ログアウトしてロック**：Mattermost からログアウトし、メモリ上の本文を消して画面を隠します。アプリ用パスワードを入力すると戻ります
+- **ログアウトのみ**：ログアウトして本文の表示を消します。優先度・ステータス・メモの一覧はそのまま見られます
+- Mattermost 側のセッションの期限は、この設定とは別にサーバーの設定に従います
+- **デスクトップアプリで開く**場合は、`mattermost://` のリンクで開きます。同じサーバーをデスクトップアプリに登録しておいてください。証明書の警告が出る場合は「サーバーが自己署名証明書を使っている場合」を参照してください
 
 ## データとセキュリティ
 
@@ -134,14 +171,15 @@ poetry run python -m mmmentiondesk
 
 ```powershell
 poetry run pytest -v                                        # テスト
-poetry run pyinstaller --onefile --windowed --name MMMentionDesk src/mmmentiondesk/__main__.py   # exe の作成
+poetry run pyinstaller --onefile --windowed --name MMMentionDesk --copy-metadata mmmentiondesk launcher.py   # exe の作成
 ```
 
 ### ディレクトリ構成
 
 ```
+launcher.py      exe 用の起動ファイル
 src/mmmentiondesk/
-├─ __main__.py   起動の入口
+├─ __main__.py   起動の入口（python -m 用）
 ├─ config.py     定数・設定の初期値
 ├─ crypto.py     鍵の生成、暗号化と復号
 ├─ store.py      暗号化データファイルの読み書き
@@ -150,6 +188,13 @@ src/mmmentiondesk/
     ├─ app.py      メイン画面
     └─ dialogs.py  パスワード・設定のダイアログ
 ```
+
+### 機密ファイルの混入防止
+- `.gitignore` で、証明書（`*.pem` など）、データファイル（`*.dat`）、CSV を除外しています
+- pre-commit で、秘密鍵や証明書・データファイルのコミットを止めます
+  ```powershell
+  poetry run pre-commit install
+  ```
 
 ## ライセンス
 
