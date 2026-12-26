@@ -6,26 +6,34 @@ from mmmentiondesk.store import Store
 PW = "test-password-123"
 
 
-def test_create_and_reopen(tmp_path):
-    f = tmp_path / "d.dat"
-    s = Store(f)
+def new_store(tmp_path):
+    s = Store(tmp_path / "d.dat")
     s.create(PW)
-    s.add_post("p1", "t1", "c1", 1000)
-    s.update("p1", status="対応中", memo="確認する")
-    s.save()
+    s.use_account("mattermost", "https://mm|taro", "taro @ mm", {"server_url": "https://mm"})
+    return s
 
-    s2 = Store(f)
+
+def reopen(s):
+    s2 = Store(s.path)
     s2.open(PW)
-    assert s2.items["p1"]["status"] == "対応中"
-    assert s2.items["p1"]["memo"] == "確認する"
-    assert len(s2.items["p1"]["history"]) == 1
+    return s2
+
+
+def test_create_and_reopen(tmp_path):
+    s = new_store(tmp_path)
+    s.add_post("p1", "t1", "c1", 1000)
+    s.update("p1", status="対応中", memo="確認する", priority="高")
+    s.save()
+    s2 = reopen(s)
+    it = s2.items["p1"]
+    assert (it["status"], it["memo"], it["priority"]) == ("対応中", "確認する", "高")
+    assert len(it["history"]) == 1
 
 
 def test_wrong_password(tmp_path):
-    f = tmp_path / "d.dat"
-    Store(f).create(PW)
+    s = new_store(tmp_path)
     with pytest.raises(crypto.DecryptError):
-        Store(f).open("wrong-password-xx")
+        Store(s.path).open("wrong-password-xx")
 
 
 def test_short_password(tmp_path):
@@ -34,15 +42,22 @@ def test_short_password(tmp_path):
 
 
 def test_no_duplicate(tmp_path):
-    s = Store(tmp_path / "d.dat")
-    s.create(PW)
+    s = new_store(tmp_path)
     assert s.add_post("p1", "t", "c", 1) is True
     assert s.add_post("p1", "t", "c", 1) is False
 
 
+def test_invalid_values(tmp_path):
+    s = new_store(tmp_path)
+    s.add_post("p1", "t", "c", 1)
+    with pytest.raises(ValueError):
+        s.update("p1", status="不明")
+    with pytest.raises(ValueError):
+        s.update("p1", priority="最優先")
+
+
 def test_query(tmp_path):
-    s = Store(tmp_path / "d.dat")
-    s.create(PW)
+    s = new_store(tmp_path)
     s.add_post("old", "t", "c", 100)
     s.add_post("new", "t", "c", 300)
     s.add_post("hide", "t", "c", 200)
@@ -53,23 +68,58 @@ def test_query(tmp_path):
 
 
 def test_change_password(tmp_path):
-    f = tmp_path / "d.dat"
-    s = Store(f)
-    s.create(PW)
+    s = new_store(tmp_path)
     s.add_post("p1", "t", "c", 1)
     s.change_password("new-password-456")
     with pytest.raises(crypto.DecryptError):
-        Store(f).open(PW)
-    s2 = Store(f)
+        Store(s.path).open(PW)
+    s2 = Store(s.path)
     s2.open("new-password-456")
     assert "p1" in s2.items
 
 
 def test_file_is_not_plaintext(tmp_path):
-    f = tmp_path / "d.dat"
-    s = Store(f)
-    s.create(PW)
+    s = new_store(tmp_path)
     s.add_post("p1", "t", "c", 1)
     s.update("p1", memo="ひみつのメモ")
     s.save()
-    assert "ひみつのメモ".encode() not in f.read_bytes()
+    assert "ひみつのメモ".encode() not in s.path.read_bytes()
+
+
+def test_settings_default_and_save(tmp_path):
+    s = new_store(tmp_path)
+    assert s.settings["idle_minutes"] == 15
+    s.settings["idle_minutes"] = 30
+    s.save()
+    assert reopen(s).settings["idle_minutes"] == 30
+
+
+# ---- アカウント ----
+def test_accounts_are_separated(tmp_path):
+    s = new_store(tmp_path)
+    s.add_post("p1", "t", "c", 1)
+    s.use_account("mattermost", "https://other|hanako", "hanako @ other", {})
+    assert s.items == {}
+    s.add_post("p2", "t", "c", 2)
+    s.save()
+    s2 = reopen(s)
+    assert len(s2.accounts) == 2
+    assert s2.current == "mattermost:https://other|hanako"
+    assert list(s2.items) == ["p2"]
+    s2.switch("mattermost:https://mm|taro")
+    assert list(s2.items) == ["p1"]
+
+
+def test_use_account_keeps_items(tmp_path):
+    s = new_store(tmp_path)
+    s.add_post("p1", "t", "c", 1)
+    s.use_account("mattermost", "https://mm|taro", "taro @ mm", {"server_url": "https://mm"})
+    assert "p1" in s.items
+
+
+def test_add_post_without_account(tmp_path):
+    s = Store(tmp_path / "d.dat")
+    s.create(PW)
+    assert s.items == {}
+    with pytest.raises(RuntimeError):
+        s.add_post("p1", "t", "c", 1)

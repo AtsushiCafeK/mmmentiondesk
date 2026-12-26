@@ -12,10 +12,10 @@ from datetime import time as dtime
 from tkinter import filedialog, messagebox, ttk
 
 from .. import crypto
-from ..api import ApiError, MMClient, SessionExpired
 from ..config import (APP_DIR, APP_NAME, APP_VERSION, AUTHOR, CA_BUNDLE, DATA_FILE,
                       GITHUB_URL, LICENSE, MIN_PASSWORD_LEN, PRIORITIES, SCRYPT_N,
                       SCRYPT_P, SCRYPT_R, STATUSES)
+from ..providers import PROVIDERS, ApiError, PostView, Provider, SessionExpired
 from ..store import Store
 from .dialogs import PasswordDialog, SettingsDialog
 
@@ -32,14 +32,13 @@ def unlock(root: tk.Tk, store: Store) -> bool:
         pw = PasswordDialog(
             root, "初回設定",
             f"アプリ用パスワードを設定してください（{MIN_PASSWORD_LEN}文字以上）。\n"
-            "Mattermostのパスワードとは別のものにしてください。\n"
+            "接続先サービスのパスワードとは別のものにしてください。\n"
             "忘れると復旧できません（データを作り直すことになります）。",
             confirm=True).show()
         if pw is None:
             return False
         store.create(pw)
         return True
-
     return ask_unlock(root, store)
 
 
@@ -70,19 +69,18 @@ def ask_unlock(root: tk.Tk, store: Store, title: str = "ロック解除") -> boo
 class App:
     def __init__(self, root: tk.Tk, store: Store):
         self.root, self.store = root, store
-        self.client: MMClient | None = None
-        self.posts: dict[str, dict | None] = {}   # 本文（メモリのみ）
-        self.channels: dict[str, str] = {}
-        self.users: dict[str, str] = {}
-        self.teams: dict[str, str] = {}
+        self.provider: Provider | None = None     # ログイン中の接続先
+        self.posts: dict[str, PostView | None] = {}  # 本文など（メモリのみ）
         self.shown: list[str] = []
         self.sort_keys: list[tuple[str, bool]] = [("created", True)]  # (列, 降順か)
         self.locked = False
         self.last_active = time.monotonic()
+        self.login_vars: dict[str, tk.StringVar] = {}
+        self.editor: tk.Widget | None = None
 
-        root.title(APP_NAME)
-        root.geometry("1150x720")
+        root.geometry("1200x720")
         self._build()
+        self.update_title()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         for ev in ("<Any-KeyPress>", "<Any-ButtonPress>", "<Motion>", "<MouseWheel>"):
             root.bind_all(ev, self.touch, add="+")
@@ -102,6 +100,8 @@ class App:
         m.add_separator()
         m.add_command(label="終了", command=self.on_close)
         menu.add_cascade(label="ファイル", menu=m)
+        self.acc_menu = tk.Menu(menu, tearoff=False, postcommand=self.fill_account_menu)
+        menu.add_cascade(label="アカウント", menu=self.acc_menu)
         h = tk.Menu(menu, tearoff=False)
         h.add_command(label="このアプリについて", command=self.show_about)
         h.add_command(label="データの保存場所と暗号化", command=self.show_data_info)
@@ -109,18 +109,28 @@ class App:
         menu.add_cascade(label="ヘルプ", menu=h)
         r.config(menu=menu)
 
+        # 1段目: 接続先の選択 + ログイン欄（接続先の定義から自動で作る）
         f1 = ttk.Frame(r, padding=4)
         f1.pack(fill="x")
-        self.v_url = tk.StringVar(value=self.store.data.get("server_url", ""))
-        self.v_user = tk.StringVar(value=self.store.data.get("username", ""))
-        self.v_pw, self.v_mfa = tk.StringVar(), tk.StringVar()
-        for lbl, var, w, show in [("サーバURL", self.v_url, 32, ""), ("ユーザー", self.v_user, 14, ""),
-                                  ("パスワード", self.v_pw, 14, "*"), ("MFA", self.v_mfa, 8, "")]:
-            ttk.Label(f1, text=lbl).pack(side="left")
-            ttk.Entry(f1, textvariable=var, width=w, show=show).pack(side="left", padx=(0, 6))
+        ttk.Label(f1, text="接続先").pack(side="left")
+        names = {cls.display_name: kind for kind, cls in PROVIDERS.items()}
+        self.kind_by_name = names
+        acc = self.store.account
+        cur_kind = acc["provider"] if acc else next(iter(PROVIDERS))
+        self.v_kind = tk.StringVar(value=PROVIDERS[cur_kind].display_name)
+        cb = ttk.Combobox(f1, textvariable=self.v_kind, values=list(names), width=12,
+                          state="readonly")
+        cb.pack(side="left", padx=(2, 8))
+        cb.bind("<<ComboboxSelected>>", lambda e: self.build_login_fields())
+        self.f_login = ttk.Frame(f1)
+        self.f_login.pack(side="left")
         self.btn_login = ttk.Button(f1, text="ログイン", command=self.login)
-        self.btn_login.pack(side="left")
+        self.btn_login.pack(side="left", padx=4)
+        self.btn_logout = ttk.Button(f1, text="ログアウト", command=self.logout, state="disabled")
+        self.btn_logout.pack(side="left")
+        self.build_login_fields()
 
+        # 2段目: 期間と取得
         f2 = ttk.Frame(r, padding=4)
         f2.pack(fill="x")
         today = date.today()
@@ -136,6 +146,7 @@ class App:
         self.v_msg = tk.StringVar(value="未ログイン")
         ttk.Label(f2, textvariable=self.v_msg).pack(side="left", padx=10)
 
+        # 3段目: 一覧の操作
         f3 = ttk.Frame(r, padding=4)
         f3.pack(fill="x")
         ttk.Label(f3, text="選択した行を").pack(side="left")
@@ -146,13 +157,13 @@ class App:
                         command=self.refresh).pack(side="left", padx=10)
         ttk.Label(f3, text="ステータス").pack(side="left")
         self.v_filter = tk.StringVar(value="すべて")
-        cb = ttk.Combobox(f3, textvariable=self.v_filter, values=["すべて"] + STATUSES,
+        fc = ttk.Combobox(f3, textvariable=self.v_filter, values=["すべて"] + STATUSES,
                           width=8, state="readonly")
-        cb.pack(side="left")
-        cb.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        fc.pack(side="left")
+        fc.bind("<<ComboboxSelected>>", lambda e: self.refresh())
         ttk.Label(f3, foreground="gray",
                   text="※ 行: Ctrl/Shift+クリックで複数選択　優先度・ステータス・メモ列はダブルクリックで編集、他の列は投稿を開く"
-                       "　見出し: クリックで並べ替え、Shift+クリックで並べ替え条件を追加"
+                       "　見出し: クリックで並べ替え、Shift+クリックで条件を追加"
                   ).pack(side="left", padx=10)
 
         cols = ("created", "channel", "sender", "priority", "status", "memo", "message")
@@ -162,15 +173,38 @@ class App:
         for c, w in zip(cols, widths):
             self.tree.column(c, width=w, stretch=(c == "message"))
         self.update_headings()
-        self.tree.bind("<Button-1>", self.on_heading_click, add="+")
         self.tree.tag_configure("hidden", foreground="gray")
         self.tree.pack(fill="both", expand=True, padx=4)
+        self.tree.bind("<Button-1>", self.on_heading_click, add="+")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<Double-1>", self.on_double)
-        self.editor: tk.Widget | None = None
 
         self.txt = tk.Text(r, height=6, wrap="word")
         self.txt.pack(fill="x", padx=4, pady=4)
+
+    def selected_kind(self) -> str:
+        return self.kind_by_name[self.v_kind.get()]
+
+    def build_login_fields(self):
+        """選んだ接続先の定義に合わせて、ログイン欄を作り直す"""
+        for w in self.f_login.winfo_children():
+            w.destroy()
+        kind = self.selected_kind()
+        acc = self.store.account
+        saved = acc["conn"] if acc and acc["provider"] == kind else {}
+        self.login_vars = {}
+        for f in PROVIDERS[kind].login_fields:
+            ttk.Label(self.f_login, text=f.label).pack(side="left")
+            v = tk.StringVar(value=saved.get(f.key, "") if f.remember else "")
+            ttk.Entry(self.f_login, textvariable=v, width=f.width,
+                      show="*" if f.secret else "").pack(side="left", padx=(0, 6))
+            self.login_vars[f.key] = v
+
+    def update_title(self):
+        acc = self.store.account
+        label = acc["label"] if acc else "アカウント未選択"
+        state = "ログイン中" if self.provider else "未ログイン"
+        self.root.title(f"{APP_NAME} - {label}（{state}）")
 
     # ---- 共通 ----
     def run_bg(self, fn, done):
@@ -185,9 +219,8 @@ class App:
 
     def handle_error(self, title: str, err: Exception):
         if isinstance(err, SessionExpired):
-            self.client = None
-            self.btn_fetch.config(state="disabled")
-            self.v_msg.set("未ログイン")
+            self.provider = None
+            self.after_logout("未ログイン")
         messagebox.showerror(title, str(err), parent=self.root)
 
     def period(self):
@@ -199,16 +232,14 @@ class App:
             return None
         return d1, d2
 
-    # ---- ログイン ----
+    # ---- ログイン・アカウント ----
     def login(self):
-        try:
-            client = MMClient(self.v_url.get(), CA_BUNDLE if CA_BUNDLE.exists() else None)
-        except ApiError as e:
-            messagebox.showerror("ログイン", str(e), parent=self.root)
-            return
-        user, pw, mfa = self.v_user.get(), self.v_pw.get(), self.v_mfa.get()
-        self.v_pw.set("")
-        self.v_mfa.set("")  # パスワードは保持しない
+        kind = self.selected_kind()
+        prov = PROVIDERS[kind]()
+        values = {k: v.get() for k, v in self.login_vars.items()}
+        for f in prov.login_fields:   # 保存しない値（パスワードなど）はすぐ消す
+            if not f.remember:
+                self.login_vars[f.key].set("")
         self.btn_login.config(state="disabled")
         self.v_msg.set("ログイン中…")
 
@@ -218,27 +249,73 @@ class App:
                 self.v_msg.set("未ログイン")
                 self.handle_error("ログイン失敗", err)
                 return
-            if self.client:
-                self.client.logout()
-            self.client = client
-            self.store.data["server_url"] = client.url
-            self.store.data["username"] = user
+            if self.provider:
+                self.provider.logout()
+            self.provider = prov
+            before = self.store.current
+            self.store.use_account(kind, prov.account_key, prov.account_label, prov.remembered(values))
             self.store.save()
+            if before != self.store.current:
+                self.posts.clear()
             self.btn_fetch.config(state="normal")
-            self.v_msg.set(f"ログイン中: {client.me['username']}")
+            self.btn_logout.config(state="normal")
+            self.v_msg.set(f"ログイン中: {prov.account_label}")
+            self.update_title()
             self.refresh()
-        self.run_bg(lambda: client.login(user, pw, mfa), done)
+        self.run_bg(lambda: prov.login(values), done)
+
+    def logout(self):
+        if self.provider:
+            self.provider.logout()
+            self.provider = None
+        self.after_logout("ログアウトしました")
+
+    def after_logout(self, msg: str):
+        self.posts.clear()            # メモリ上の本文を消す
+        self.txt.delete("1.0", "end")
+        self.btn_fetch.config(state="disabled")
+        self.btn_logout.config(state="disabled")
+        self.v_msg.set(msg)
+        self.update_title()
+        self.render(self.shown)
+
+    def fill_account_menu(self):
+        self.acc_menu.delete(0, "end")
+        if not self.store.accounts:
+            self.acc_menu.add_command(label="（まだアカウントがありません）", state="disabled")
+            return
+        for acc_id, acc in self.store.accounts.items():
+            name = PROVIDERS[acc["provider"]].display_name if acc["provider"] in PROVIDERS else acc["provider"]
+            mark = "● " if acc_id == self.store.current else "　 "
+            self.acc_menu.add_command(label=f"{mark}{name}: {acc['label']}",
+                                      command=lambda a=acc_id: self.switch_account(a))
+
+    def switch_account(self, acc_id: str):
+        if acc_id == self.store.current:
+            return
+        if self.provider:
+            self.logout()
+        self.store.switch(acc_id)
+        self.store.save()
+        acc = self.store.account
+        self.v_kind.set(PROVIDERS[acc["provider"]].display_name)
+        self.build_login_fields()
+        self.posts.clear()
+        self.update_title()
+        self.v_msg.set("アカウントを切り替えました。ログインすると本文を表示します")
+        self.refresh()
 
     # ---- 取得 ----
     def fetch(self):
         p = self.period()
-        if not p or not self.client:
+        if not p or not self.provider:
             return
+        prov = self.provider
         self.btn_fetch.config(state="disabled")
         self.v_msg.set("取得中…")
 
         def done(hits, err):
-            self.btn_fetch.config(state="normal" if self.client else "disabled")
+            self.btn_fetch.config(state="normal" if self.provider else "disabled")
             if err:
                 self.handle_error("取得失敗", err)
                 return
@@ -247,7 +324,7 @@ class App:
             self.store.save()
             self.v_msg.set(f"ヒット {len(hits)} 件 / 新規 {new} 件")
             self.refresh()
-        self.run_bg(lambda: self.client.search_mentions(*p), done)
+        self.run_bg(lambda: prov.search_mentions(*p), done)
 
     # ---- 表示 ----
     def refresh(self):
@@ -259,42 +336,33 @@ class App:
         flt = self.v_filter.get()
         ids = self.store.query(ms1, ms2, include_hidden=self.v_hidden.get(),
                                status=None if flt == "すべて" else flt)
-        missing = [i for i in ids if i not in self.posts]
-        if not (missing and self.client):
+        missing = {i: self.store.items[i] for i in ids if i not in self.posts}
+        if not (missing and self.provider):
             self.render(ids)
             return
-        client = self.client
-
-        def load():
-            posts = client.get_posts(missing)
-            names = client.usernames({x["user_id"] for x in posts.values()})
-            chans = {self.store.items[i]["channel_id"] for i in missing}
-            return posts, dict(names), {c: client.channel_name(c) for c in chans}
+        prov = self.provider
 
         def done(res, err):
             if err:
                 self.render(ids)
                 self.handle_error("本文の取得失敗", err)
                 return
-            posts, names, chans = res
-            for i in missing:
-                self.posts[i] = posts.get(i)  # 見られない投稿は None
-            self.users.update(names)
-            self.channels.update(chans)
+            self.posts.update(res)
             self.render(ids)
-        self.run_bg(load, done)
+        self.run_bg(lambda: prov.fetch_posts(missing), done)
 
     def render(self, ids: list[str]):
         self.close_editor()
-        sel = [s for s in self.tree.selection()]
+        sel = list(self.tree.selection())
         self.tree.delete(*self.tree.get_children())
-        ids = self.sorted_ids(ids)
+        ids = self.sorted_ids([i for i in ids if i in self.store.items])
         for pid in ids:
             it = self.store.items[pid]
+            v = self.posts.get(pid)
             created = datetime.fromtimestamp(it["create_at"] / 1000).strftime("%Y-%m-%d %H:%M")
             self.tree.insert("", "end", iid=pid, tags=("hidden",) if it["hidden"] else (),
-                             values=(created, self.channels.get(it["channel_id"], ""),
-                                     self.sender(pid), it.get("priority", ""), it["status"], it["memo"],
+                             values=(created, v.channel if v else "", v.sender if v else "",
+                                     it.get("priority", ""), it["status"], it["memo"],
                                      self.body(pid).replace("\n", " ")[:150]))
         self.shown = ids
         keep = [s for s in sel if self.tree.exists(s)]
@@ -304,25 +372,21 @@ class App:
     def body(self, pid: str) -> str:
         if pid not in self.posts:
             return NO_LOGIN
-        p = self.posts[pid]
-        return p["message"] if p else NOT_FOUND
-
-    def sender(self, pid: str) -> str:
-        p = self.posts.get(pid)
-        return self.users.get(p["user_id"], "") if p else ""
+        v = self.posts[pid]
+        return v.message if v else NOT_FOUND
 
     def on_select(self, _=None):
         sel = self.tree.selection()
         self.txt.delete("1.0", "end")
         if len(sel) == 1:
             pid = sel[0]
-            it = self.store.items[pid]
-            self.txt.insert("end", f"[{self.channels.get(it['channel_id'], '')}] "
-                                   f"{self.sender(pid)}\n\n{self.body(pid)}")
+            v = self.posts.get(pid)
+            head = f"[{v.channel}] {v.sender}\n\n" if v else ""
+            self.txt.insert("end", head + self.body(pid))
         elif sel:
             self.txt.insert("end", f"{len(sel)} 件を選択中")
 
-    # ---- ダブルクリック: 編集 or ブラウザ ----
+    # ---- ダブルクリック: 編集 or 投稿を開く ----
     def on_double(self, e):
         if self.tree.identify_region(e.x, e.y) != "cell":
             return
@@ -350,57 +414,6 @@ class App:
             menu.add_command(label=v or "（なし）",
                              command=lambda v=v: self.commit(pid, **{field: v}))
         menu.tk_popup(self.tree.winfo_rootx() + x, self.tree.winfo_rooty() + y + h)
-
-    # ---- 並べ替え ----
-    def on_heading_click(self, e):
-        if self.tree.identify_region(e.x, e.y) != "heading":
-            return
-        col = self.cols[int(self.tree.identify_column(e.x)[1:]) - 1]
-        keys = dict(self.sort_keys)
-        if e.state & 0x0001:                      # Shift: 条件を追加 / 向きを反転
-            if col in keys:
-                self.sort_keys = [(c, (not d) if c == col else d) for c, d in self.sort_keys]
-            else:
-                self.sort_keys.append((col, False))
-        else:                                     # 通常: その列だけで並べ替え
-            if len(self.sort_keys) == 1 and col in keys:
-                self.sort_keys = [(col, not keys[col])]
-            else:
-                self.sort_keys = [(col, False)]
-        self.update_headings()
-        self.render(self.shown)
-        return "break"
-
-    def update_headings(self):
-        marks = {c: (i, d) for i, (c, d) in enumerate(self.sort_keys, 1)}
-        for c in self.cols:
-            t = HEADS[c]
-            if c in marks:
-                i, d = marks[c]
-                t += (" ▼" if d else " ▲") + (str(i) if len(self.sort_keys) > 1 else "")
-            self.tree.heading(c, text=t)
-
-    def sort_value(self, pid: str, col: str):
-        it = self.store.items[pid]
-        if col == "created":
-            return it["create_at"]
-        if col == "channel":
-            return self.channels.get(it["channel_id"], "")
-        if col == "sender":
-            return self.sender(pid)
-        if col == "priority":
-            return PRIORITY_ORDER.get(it.get("priority", ""), 3)
-        if col == "status":
-            return STATUSES.index(it["status"])
-        if col == "memo":
-            return (it["memo"] == "", it["memo"])  # 空欄は後ろ
-        return self.body(pid)
-
-    def sorted_ids(self, ids: list[str]) -> list[str]:
-        out = list(ids)
-        for col, desc in reversed(self.sort_keys):  # 安定ソートを後ろの条件から重ねる
-            out.sort(key=lambda p: self.sort_value(p, col), reverse=desc)
-        return out
 
     def edit_memo(self, pid: str, col_id: str):
         self.close_editor()
@@ -434,6 +447,170 @@ class App:
         self.store.save()
         self.refresh()
 
+    # ---- 並べ替え ----
+    def on_heading_click(self, e):
+        if self.tree.identify_region(e.x, e.y) != "heading":
+            return
+        col = self.cols[int(self.tree.identify_column(e.x)[1:]) - 1]
+        keys = dict(self.sort_keys)
+        if e.state & 0x0001:                      # Shift: 条件を追加 / 向きを反転
+            if col in keys:
+                self.sort_keys = [(c, (not d) if c == col else d) for c, d in self.sort_keys]
+            else:
+                self.sort_keys.append((col, False))
+        else:                                     # 通常: その列だけで並べ替え
+            if len(self.sort_keys) == 1 and col in keys:
+                self.sort_keys = [(col, not keys[col])]
+            else:
+                self.sort_keys = [(col, False)]
+        self.update_headings()
+        self.render(self.shown)
+        return "break"
+
+    def update_headings(self):
+        marks = {c: (i, d) for i, (c, d) in enumerate(self.sort_keys, 1)}
+        for c in self.cols:
+            t = HEADS[c]
+            if c in marks:
+                i, d = marks[c]
+                t += (" ▼" if d else " ▲") + (str(i) if len(self.sort_keys) > 1 else "")
+            self.tree.heading(c, text=t)
+
+    def sort_value(self, pid: str, col: str):
+        it = self.store.items[pid]
+        v = self.posts.get(pid)
+        if col == "created":
+            return it["create_at"]
+        if col == "channel":
+            return v.channel if v else ""
+        if col == "sender":
+            return v.sender if v else ""
+        if col == "priority":
+            return PRIORITY_ORDER.get(it.get("priority", ""), 3)
+        if col == "status":
+            return STATUSES.index(it["status"])
+        if col == "memo":
+            return (it["memo"] == "", it["memo"])  # 空欄は後ろ
+        return self.body(pid)
+
+    def sorted_ids(self, ids: list[str]) -> list[str]:
+        out = list(ids)
+        for col, desc in reversed(self.sort_keys):  # 安定ソートを後ろの条件から重ねる
+            out.sort(key=lambda p: self.sort_value(p, col), reverse=desc)
+        return out
+
+    # ---- 非表示（複数選択対応） ----
+    def set_hidden(self, hidden: bool):
+        sel = [p for p in self.tree.selection() if self.store.items[p]["hidden"] != hidden]
+        if not sel:
+            return
+        for pid in sel:
+            self.store.update(pid, hidden=hidden)
+        self.store.save()
+        self.v_msg.set(f"{len(sel)} 件を{'非表示に' if hidden else '表示に戻'}しました")
+        self.refresh()
+
+    # ---- 投稿を開く ----
+    def open_link(self, pid: str):
+        if not pid:
+            return
+        if not self.provider:
+            messagebox.showinfo("投稿を開く", "ログインしてください", parent=self.root)
+            return
+        item = self.store.items[pid]
+        try:
+            url = None
+            if self.store.settings.get("open_with") == "desktop":
+                url = self.provider.app_link(pid, item)
+            if url is None:
+                webbrowser.open(self.provider.permalink(pid, item))
+                return
+        except ApiError as e:
+            self.handle_error("投稿を開く", e)
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(url)  # noqa: S606
+            else:
+                webbrowser.open(url)
+        except OSError:
+            messagebox.showerror(
+                "デスクトップアプリで開く",
+                "デスクトップアプリを起動できませんでした。\n"
+                "インストールされているか確認するか、設定でブラウザに切り替えてください。",
+                parent=self.root)
+
+    # ---- 無操作タイムアウト ----
+    def touch(self, _=None):
+        self.last_active = time.monotonic()
+
+    def check_idle(self):
+        mins = self.store.settings["idle_minutes"]
+        if (not self.locked and mins > 0
+                and time.monotonic() - self.last_active >= mins * 60):
+            self.idle_timeout()
+        self.root.after(30_000, self.check_idle)
+
+    def idle_timeout(self, force_lock: bool = False):
+        lock = force_lock or self.store.settings["idle_action"] == "lock"
+        if not lock and not self.provider:
+            return                    # ログアウト済みなら何もしない
+        if self.provider:
+            self.provider.logout()
+            self.provider = None
+        self.after_logout("無操作のためログアウトしました")
+        if not lock:
+            return
+        self.locked = True
+        self.root.withdraw()
+        if not ask_unlock(self.root, self.store, "ロック中"):
+            self.root.destroy()
+            return
+        self.locked = False
+        self.touch()
+        self.root.deiconify()
+        self.v_msg.set("ロックを解除しました。ログインすると本文を表示します")
+        self.refresh()
+
+    # ---- メニュー ----
+    def open_settings(self):
+        res = SettingsDialog(self.root, self.store.settings).show()
+        if res:
+            self.store.settings.update(res)
+            self.store.save()
+            self.touch()
+
+    def change_password(self):
+        pw = PasswordDialog(self.root, "パスワードの変更",
+                            f"新しいアプリ用パスワード（{MIN_PASSWORD_LEN}文字以上）", confirm=True).show()
+        if pw:
+            self.store.change_password(pw)
+            messagebox.showinfo("パスワードの変更", "変更しました", parent=self.root)
+
+    def export_csv(self):
+        if not self.shown:
+            messagebox.showinfo("CSV書き出し", "表示中の投稿がありません", parent=self.root)
+            return
+        if not messagebox.askyesno(
+                "CSV書き出し",
+                "書き出したファイルは暗号化されず、本文が平文で保存されます。\n"
+                "取り扱いに注意してください。続けますか？", parent=self.root):
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".csv",
+                                            filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["post_id", "日時", "チャンネル", "送信者", "優先度", "ステータス", "メモ", "本文"])
+            for pid in self.shown:
+                it, v = self.store.items[pid], self.posts.get(pid)
+                w.writerow([pid,
+                            datetime.fromtimestamp(it["create_at"] / 1000).strftime("%Y-%m-%d %H:%M"),
+                            v.channel if v else "", v.sender if v else "",
+                            it.get("priority", ""), it["status"], it["memo"], self.body(pid)])
+        messagebox.showinfo("CSV書き出し", f"{len(self.shown)} 件を書き出しました", parent=self.root)
+
     # ---- ヘルプ ----
     def show_about(self):
         win = tk.Toplevel(self.root)
@@ -444,7 +621,8 @@ class App:
         f.pack()
         ttk.Label(f, text=f"{APP_NAME}  ver {APP_VERSION}",
                   font=("", 12, "bold")).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        rows = [("作成者", AUTHOR), ("ライセンス", LICENSE), ("GitHub", GITHUB_URL)]
+        rows = [("作成者", AUTHOR), ("ライセンス", LICENSE), ("GitHub", GITHUB_URL),
+                ("対応する接続先", "、".join(c.display_name for c in PROVIDERS.values()))]
         for i, (k, v) in enumerate(rows, 1):
             ttk.Label(f, text=k).grid(row=i, column=0, sticky="nw", padx=(0, 12))
             lbl = ttk.Label(f, text=v, foreground="blue" if k == "GitHub" else "")
@@ -459,19 +637,20 @@ class App:
         win = tk.Toplevel(self.root)
         win.title("データの保存場所と暗号化")
         win.transient(self.root)
-        txt = tk.Text(win, width=80, height=22, wrap="word")
+        txt = tk.Text(win, width=80, height=24, wrap="word")
         txt.pack(padx=8, pady=8)
         txt.insert("end", f"""■ 保存場所
   データフォルダ : {APP_DIR}
   データファイル : {DATA_FILE}
   サーバー証明書 : {CA_BUNDLE}{"" if CA_BUNDLE.exists() else "（未配置）"}
 
-■ 保存している内容
+■ 保存している内容（接続先アカウントごとに分けて保存）
+  ・接続先の種類、アカウント名、接続先URLとユーザー名
   ・投稿ID、チーム、チャンネル、投稿日時
   ・優先度、ステータス、メモ、非表示フラグ、変更履歴
-  ・接続先URL、ユーザー名
+  ・アプリの設定
   ※ 投稿の本文・送信者名・チャンネル名は保存しません（表示のたびにサーバーから取得し、メモリにだけ置きます）
-  ※ Mattermost のパスワードとセッション情報は保存しません
+  ※ 接続先のパスワードとセッション情報は保存しません
 
 ■ 暗号化の方式
   ・鍵の生成 : アプリ用パスワード + ランダムなソルト（16バイト）から scrypt（N={SCRYPT_N}, r={SCRYPT_R}, p={SCRYPT_P}）で256ビット鍵を生成
@@ -501,131 +680,9 @@ class App:
         else:
             subprocess.run(["xdg-open", str(APP_DIR)], check=False)
 
-    # ---- 非表示（複数選択対応） ----
-    def set_hidden(self, hidden: bool):
-        sel = [p for p in self.tree.selection() if self.store.items[p]["hidden"] != hidden]
-        if not sel:
-            return
-        for pid in sel:
-            self.store.update(pid, hidden=hidden)
-        self.store.save()
-        self.v_msg.set(f"{len(sel)} 件を{'非表示に' if hidden else '表示に戻'}しました")
-        self.refresh()
-
-    def open_link(self, pid: str):
-        if not pid:
-            return
-        if not self.client:
-            messagebox.showinfo("ブラウザで開く", "ログインしてください", parent=self.root)
-            return
-        tid = self.store.items[pid]["team_id"]
-        try:
-            if tid not in self.teams:
-                self.teams[tid] = self.client.team_name(tid)
-        except ApiError as e:
-            self.handle_error("ブラウザで開く", e)
-            return
-        url = f"{self.client.url}/{self.teams[tid]}/pl/{pid}"
-        if self.store.settings.get("open_with") == "desktop":
-            # デスクトップアプリのディープリンク（https:// を mattermost:// に置き換える）
-            url = "mattermost://" + url.split("://", 1)[1]
-            try:
-                if sys.platform == "win32":
-                    os.startfile(url)  # noqa: S606
-                else:
-                    webbrowser.open(url)
-            except OSError:
-                messagebox.showerror(
-                    "デスクトップアプリで開く",
-                    "Mattermost デスクトップアプリを起動できませんでした。\n"
-                    "インストールされているか確認するか、設定でブラウザに切り替えてください。",
-                    parent=self.root)
-            return
-        webbrowser.open(url)
-
-    # ---- 無操作タイムアウト ----
-    def touch(self, _=None):
-        self.last_active = time.monotonic()
-
-    def check_idle(self):
-        mins = self.store.settings["idle_minutes"]
-        if (not self.locked and mins > 0
-                and time.monotonic() - self.last_active >= mins * 60):
-            self.idle_timeout()
-        self.root.after(30_000, self.check_idle)
-
-    def logout_and_clear(self):
-        if self.client:
-            self.client.logout()
-            self.client = None
-        self.posts.clear()            # メモリ上の本文を消す
-        self.txt.delete("1.0", "end")
-        self.btn_fetch.config(state="disabled")
-        self.v_msg.set("未ログイン")
-
-    def idle_timeout(self, force_lock: bool = False):
-        lock = force_lock or self.store.settings["idle_action"] == "lock"
-        if not lock and not self.client:
-            return                    # ログアウト済みなら何もしない
-        self.logout_and_clear()
-        if not lock:
-            self.render(self.shown)
-            self.v_msg.set("無操作のためログアウトしました")
-            return
-        self.locked = True
-        self.render(self.shown)
-        self.root.withdraw()
-        ok = ask_unlock(self.root, self.store, "ロック中")
-        if not ok:
-            self.root.destroy()
-            return
-        self.locked = False
-        self.touch()
-        self.root.deiconify()
-        self.refresh()
-
-    def open_settings(self):
-        res = SettingsDialog(self.root, self.store.settings).show()
-        if res:
-            self.store.settings.update(res)
-            self.store.save()
-            self.touch()
-
-    # ---- メニュー ----
-    def change_password(self):
-        pw = PasswordDialog(self.root, "パスワードの変更",
-                            f"新しいアプリ用パスワード（{MIN_PASSWORD_LEN}文字以上）", confirm=True).show()
-        if pw:
-            self.store.change_password(pw)
-            messagebox.showinfo("パスワードの変更", "変更しました", parent=self.root)
-
-    def export_csv(self):
-        if not self.shown:
-            messagebox.showinfo("CSV書き出し", "表示中の投稿がありません", parent=self.root)
-            return
-        if not messagebox.askyesno(
-                "CSV書き出し",
-                "書き出したファイルは暗号化されず、本文が平文で保存されます。\n"
-                "取り扱いに注意してください。続けますか？", parent=self.root):
-            return
-        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".csv",
-                                            filetypes=[("CSV", "*.csv")])
-        if not path:
-            return
-        with open(path, "w", encoding="utf-8-sig", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["post_id", "日時", "チャンネル", "送信者", "優先度", "ステータス", "メモ", "本文"])
-            for pid in self.shown:
-                it = self.store.items[pid]
-                w.writerow([pid,
-                            datetime.fromtimestamp(it["create_at"] / 1000).strftime("%Y-%m-%d %H:%M"),
-                            self.channels.get(it["channel_id"], ""), self.sender(pid),
-                            it.get("priority", ""), it["status"], it["memo"], self.body(pid)])
-        messagebox.showinfo("CSV書き出し", f"{len(self.shown)} 件を書き出しました", parent=self.root)
-
     def on_close(self):
-        if self.client:
-            self.client.logout()
+        if self.provider:
+            self.provider.logout()
         self.root.destroy()
 
 
