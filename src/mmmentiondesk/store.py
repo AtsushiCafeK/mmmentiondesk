@@ -10,14 +10,18 @@
       "provider": "mattermost",
       "label": "taro @ host:8065",
       "conn": {"server_url": "...", "username": "..."},   # 保存してよい接続情報だけ
+      "sync": {"last_at": "2026-12-26 10:15:00", "until": "2026-12-26"},  # 前回の「新着を取得」
       "items": {"<post_id>": {...}}
     }
   }
 }
+
+暗号化は crypto.py（データ用の鍵を、アプリ用パスワードとバックアップコードで包む）。
 """
 import json
 import os
-from datetime import datetime
+import shutil
+from datetime import date, datetime
 from pathlib import Path
 
 from . import crypto
@@ -32,29 +36,74 @@ def _empty() -> dict:
 class Store:
     def __init__(self, path: Path):
         self.path = Path(path)
-        self._key: bytes | None = None
-        self._salt: bytes | None = None
+        self._dek: bytes | None = None        # データ用の鍵（メモリのみ）
+        self._slots: dict = {}                 # 包んだ鍵（password / recovery）
         self.data: dict = _empty()
+        self.upgraded = False                  # 旧形式から変換したとき True
 
     # ---- 開く・作る・保存 ----
     def exists(self) -> bool:
         return self.path.exists()
 
-    def create(self, password: str) -> None:
+    @staticmethod
+    def _check_password(password: str) -> None:
         if len(password) < MIN_PASSWORD_LEN:
             raise ValueError(f"パスワードは{MIN_PASSWORD_LEN}文字以上にしてください")
-        self._salt = crypto.new_salt()
-        self._key = crypto.derive_key(password, self._salt)
+
+    def create(self, password: str) -> None:
+        self._check_password(password)
+        self._dek = crypto.new_data_key()
+        self._slots = {"password": crypto.make_slot("password", password, self._dek)}
         self.data = _empty()
         self.save()
 
     def open(self, password: str) -> None:
         blob = self.path.read_bytes()
-        salt = crypto.read_salt(blob)
-        key = crypto.derive_key(password, salt)
-        data = json.loads(crypto.decrypt(key, blob))  # 違えば DecryptError
-        self._key, self._salt = key, salt
+        if crypto.is_legacy(blob):                     # 形式1 → 形式2に変換
+            data = json.loads(crypto.decrypt_legacy(password, blob))
+            shutil.copy2(self.path, self.path.with_name(self.path.name + ".v1.bak"))
+            self._dek = crypto.new_data_key()
+            self._slots = {"password": crypto.make_slot("password", password, self._dek)}
+            self.data = self._migrate(data)
+            self.save()
+            self.upgraded = True
+            return
+        header = crypto.read_header(blob)
+        dek = crypto.open_slot("password", password, header["slots"]["password"], header["kdf"])
+        self._load(dek, header, blob)
+
+    def open_with_recovery(self, code: str) -> None:
+        """バックアップコードで開く。このあと必ず reset_password で新しいパスワードを設定する"""
+        blob = self.path.read_bytes()
+        if crypto.is_legacy(blob):
+            raise crypto.DecryptError("このデータにはバックアップコードがありません")
+        header = crypto.read_header(blob)
+        slot = header["slots"].get("recovery")
+        if not slot:
+            raise crypto.DecryptError("このデータにはバックアップコードがありません")
+        dek = crypto.open_slot("recovery", crypto.normalize_code(code), slot, header["kdf"])
+        self._load(dek, header, blob)
+
+    def _load(self, dek: bytes, header: dict, blob: bytes) -> None:
+        data = json.loads(crypto.unpack(dek, blob))
+        self._dek, self._slots = dek, dict(header["slots"])
         self.data = self._migrate(data)
+
+    def has_recovery_file(self) -> bool:
+        """ファイルにバックアップコードがあるか（復号せずに調べる）"""
+        if not self.exists():
+            return False
+        blob = self.path.read_bytes()
+        if crypto.is_legacy(blob):
+            return False
+        try:
+            return "recovery" in crypto.read_header(blob)["slots"]
+        except crypto.DecryptError:
+            return False
+
+    @property
+    def has_recovery(self) -> bool:
+        return "recovery" in self._slots
 
     @staticmethod
     def _migrate(d: dict) -> dict:
@@ -78,19 +127,42 @@ class Store:
         return d
 
     def save(self) -> None:
+        header = {"kdf": crypto.kdf_params(), "slots": self._slots}
         raw = json.dumps(self.data, ensure_ascii=False).encode("utf-8")
-        blob = crypto.encrypt(self._key, self._salt, raw)
+        blob = crypto.pack(header, self._dek, raw)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_bytes(blob)
         os.replace(tmp, self.path)  # 書き込み途中で落ちても元のファイルは壊れない
 
+    # ---- パスワードとバックアップコード ----
     def change_password(self, new_password: str) -> None:
-        if len(new_password) < MIN_PASSWORD_LEN:
-            raise ValueError(f"パスワードは{MIN_PASSWORD_LEN}文字以上にしてください")
-        self._salt = crypto.new_salt()
-        self._key = crypto.derive_key(new_password, self._salt)
+        """パスワードを変える（データ用の鍵は同じ。バックアップコードもそのまま使える）"""
+        self._check_password(new_password)
+        self._slots["password"] = crypto.make_slot("password", new_password, self._dek)
         self.save()
+
+    reset_password = change_password  # バックアップコードで開いた後の再設定
+
+    def create_recovery_code(self) -> str:
+        """バックアップコードを作る（作り直すと古いコードは使えなくなる）。コードを返す"""
+        code = crypto.new_recovery_code()
+        self._slots["recovery"] = crypto.make_slot("recovery", crypto.normalize_code(code), self._dek)
+        self.save()
+        return code
+
+    def remove_recovery_code(self) -> None:
+        self._slots.pop("recovery", None)
+        self.save()
+
+    def reset_file(self) -> Path | None:
+        """初期化。今のファイルは削除せず、日時付きの名前に変えて残す。残したパスを返す"""
+        self._dek, self._slots, self.data = None, {}, _empty()
+        if not self.exists():
+            return None
+        old = self.path.with_name(f"{self.path.stem}.{datetime.now():%Y%m%d-%H%M%S}.old")
+        os.replace(self.path, old)
+        return old
 
     # ---- 設定 ----
     @property
@@ -124,6 +196,18 @@ class Store:
         if acc_id not in self.accounts:
             raise KeyError(acc_id)
         self.data["current"] = acc_id
+
+    # ---- 取得の記録（今のアカウント） ----
+    @property
+    def sync(self) -> dict:
+        acc = self.account
+        return acc.get("sync", {}) if acc else {}
+
+    def mark_synced(self, until: date) -> None:
+        if self.account is None:
+            return
+        self.account["sync"] = {"last_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "until": until.isoformat()}
 
     # ---- データ操作（今のアカウントが対象） ----
     @property

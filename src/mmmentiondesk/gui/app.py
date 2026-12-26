@@ -13,11 +13,13 @@ from tkinter import filedialog, messagebox, ttk
 
 from .. import crypto
 from ..config import (APP_DIR, APP_NAME, APP_VERSION, AUTHOR, CA_BUNDLE, DATA_FILE,
-                      GITHUB_URL, LICENSE, MIN_PASSWORD_LEN, PRIORITIES, SCRYPT_N,
-                      SCRYPT_P, SCRYPT_R, STATUSES)
+                      DISPLAY_RANGES, FETCH_COOLDOWN_SEC, GITHUB_URL, INITIAL_FETCH_DAYS,
+                      LICENSE, MIN_PASSWORD_LEN, PRIORITIES, SCRYPT_N, SCRYPT_P, SCRYPT_R,
+                      STATUSES)
 from ..providers import PROVIDERS, ApiError, PostView, Provider, SessionExpired
 from ..store import Store
-from .dialogs import PasswordDialog, SettingsDialog
+from .dialogs import (FORGOT, ChoiceDialog, PasswordDialog, RecoveryCodeDialog,
+                      SettingsDialog, TextInputDialog)
 
 NO_LOGIN = "（ログインすると表示）"
 NOT_FOUND = "（取得できません）"
@@ -26,43 +28,141 @@ HEADS = {"created": "日時", "channel": "チャンネル", "sender": "送信者
          "status": "ステータス", "memo": "メモ", "message": "本文"}
 
 
-# ---------- 起動時のロック解除 ----------
+# ---------- 起動時のロック解除・パスワードを忘れた場合 ----------
 def unlock(root: tk.Tk, store: Store) -> bool:
     if not store.exists():
-        pw = PasswordDialog(
-            root, "初回設定",
-            f"アプリ用パスワードを設定してください（{MIN_PASSWORD_LEN}文字以上）。\n"
-            "接続先サービスのパスワードとは別のものにしてください。\n"
-            "忘れると復旧できません（データを作り直すことになります）。",
-            confirm=True).show()
-        if pw is None:
-            return False
-        store.create(pw)
-        return True
+        return first_setup(root, store)
     return ask_unlock(root, store)
+
+
+def first_setup(root: tk.Tk, store: Store, title: str = "初回設定") -> bool:
+    pw = PasswordDialog(
+        root, title,
+        f"アプリ用パスワードを設定してください（{MIN_PASSWORD_LEN}文字以上）。\n"
+        "接続先サービスのパスワードとは別のものにしてください。",
+        confirm=True).show()
+    if pw is None:
+        return False
+    store.create(pw)
+    offer_recovery_code(root, store)
+    return True
+
+
+def offer_recovery_code(root: tk.Tk, store: Store, message: str | None = None) -> None:
+    ans = ChoiceDialog(
+        root, "バックアップコード",
+        message or ("バックアップコードを作りますか？\n"
+                    "アプリ用パスワードを忘れたとき、コードがあればデータを残したまま"
+                    "新しいパスワードを設定できます。\n"
+                    "作らない場合、パスワードを忘れたら初期化するしかありません"
+                    "（あとから「ファイル」メニューで作れます）。"),
+        [("yes", "作る（おすすめ）"), ("no", "作らない")]).show()
+    if ans == "yes":
+        RecoveryCodeDialog(root, store.create_recovery_code()).show()
+
+
+def _wait_after_fail(root: tk.Tk, fails: int, msg: str) -> None:
+    wait = 0 if fails < 3 else min(30, 5 * (fails - 2))
+    if wait:
+        msg += f"\n{wait}秒後に再入力できます。"
+    messagebox.showerror("確認できません", msg, parent=root)
+    if wait:
+        time.sleep(wait)
 
 
 def ask_unlock(root: tk.Tk, store: Store, title: str = "ロック解除") -> bool:
     fails = 0
     while True:
-        pw = PasswordDialog(
-            root, title,
-            "アプリ用パスワードを入力してください。\n"
-            f"忘れた場合は {DATA_FILE} を削除すると作り直せます。").show()
+        pw = PasswordDialog(root, title, "アプリ用パスワードを入力してください。",
+                            forgot=True).show()
         if pw is None:
             return False
+        if pw == FORGOT:
+            res = forgot_password(root, store)
+            if res is None:
+                continue          # パスワードの入力に戻る
+            return res
         try:
             store.open(pw)
-            return True
         except crypto.DecryptError:
             fails += 1
-            wait = 0 if fails < 3 else min(30, 5 * (fails - 2))
-            msg = "パスワードが違います。"
-            if wait:
-                msg += f"\n{wait}秒後に再入力できます。"
-            messagebox.showerror("ロック解除", msg, parent=root)
-            if wait:
-                time.sleep(wait)
+            _wait_after_fail(root, fails, "パスワードが違います。")
+            continue
+        if store.upgraded:        # 旧形式から変換したとき
+            store.upgraded = False
+            if not store.has_recovery:
+                offer_recovery_code(root, store, (
+                    "データファイルを新しい形式に変換しました"
+                    "（変換前のファイルは .v1.bak として残しています）。\n"
+                    "新しい形式では、パスワードを忘れたときのためのバックアップコードを作れます。"
+                    "作りますか？"))
+        return True
+
+
+def forgot_password(root: tk.Tk, store: Store) -> bool | None:
+    """True = 開けた、False = 終了、None = パスワードの入力に戻る"""
+    if store.has_recovery_file():
+        choice = ChoiceDialog(
+            root, "パスワードを忘れた場合",
+            "バックアップコードがあれば、データを残したまま新しいパスワードを設定できます。\n"
+            "コードもない場合は初期化します（優先度・ステータス・メモが失われます）。",
+            [("code", "バックアップコードで再設定"), ("reset", "初期化"), ("back", "戻る")]).show()
+    else:
+        choice = ChoiceDialog(
+            root, "パスワードを忘れた場合",
+            "バックアップコードが作られていないため、データを開く方法はありません。\n"
+            "初期化すると、優先度・ステータス・メモが失われます。"
+            "投稿はサーバーからもう一度取得できます。",
+            [("reset", "初期化"), ("back", "戻る")]).show()
+    if choice in (None, "back"):
+        return None
+    if choice == "code":
+        return recover_with_code(root, store)
+    return reset_data(root, store)
+
+
+def recover_with_code(root: tk.Tk, store: Store) -> bool | None:
+    fails = 0
+    while True:
+        code = TextInputDialog(root, "バックアップコードで再設定",
+                               "控えておいたバックアップコードを入力してください。\n"
+                               "ハイフンや空白、大文字・小文字の違いは気にしなくて構いません。",
+                               "コード").show()
+        if code is None:
+            return None
+        try:
+            store.open_with_recovery(code)
+            break
+        except crypto.DecryptError:
+            fails += 1
+            _wait_after_fail(root, fails, "バックアップコードが違います。")
+    pw = PasswordDialog(root, "新しいパスワード",
+                        f"新しいアプリ用パスワードを設定してください（{MIN_PASSWORD_LEN}文字以上）。",
+                        confirm=True).show()
+    if pw is None:
+        return None
+    store.reset_password(pw)
+    offer_recovery_code(root, store, (
+        "新しいパスワードを設定しました。\n"
+        "使ったバックアップコードは、入力したことで人目に触れた可能性があります。"
+        "新しいコードに作り直しますか？（作り直すと、今のコードは使えなくなります）"))
+    return True
+
+
+def reset_data(root: tk.Tk, store: Store) -> bool | None:
+    ok = TextInputDialog(
+        root, "初期化の確認",
+        "初期化すると、優先度・ステータス・メモ・設定・保存したアカウントが使えなくなります。\n"
+        f"今のデータファイルは削除せず、{DATA_FILE.stem}.日時.old という名前で残します"
+        "（パスワードを思い出したら、名前を戻せば使えます）。\n\n"
+        "続ける場合は「初期化」と入力してください。",
+        "入力", expect="初期化", width=12).show()
+    if ok is None:
+        return None
+    old = store.reset_file()
+    if old:
+        messagebox.showinfo("初期化", f"今までのデータは次の名前で残しました。\n{old}", parent=root)
+    return first_setup(root, store, "初期化後の設定")
 
 
 # ---------- メイン画面 ----------
@@ -77,6 +177,9 @@ class App:
         self.last_active = time.monotonic()
         self.login_vars: dict[str, tk.StringVar] = {}
         self.editor: tk.Widget | None = None
+        self.fetching = False
+        self.cooldown_until = 0.0
+        self._tick = False
 
         root.geometry("1200x720")
         self._build()
@@ -96,6 +199,8 @@ class App:
         m.add_command(label="今すぐロック", command=lambda: self.idle_timeout(force_lock=True))
         m.add_separator()
         m.add_command(label="アプリ用パスワードの変更", command=self.change_password)
+        m.add_command(label="バックアップコードの作成・作り直し", command=self.make_recovery_code)
+        m.add_command(label="バックアップコードの削除", command=self.delete_recovery_code)
         m.add_command(label="CSVに書き出し", command=self.export_csv)
         m.add_separator()
         m.add_command(label="終了", command=self.on_close)
@@ -130,57 +235,88 @@ class App:
         self.btn_logout.pack(side="left")
         self.build_login_fields()
 
-        # 2段目: 期間と取得
-        f2 = ttk.Frame(r, padding=4)
-        f2.pack(fill="x")
-        today = date.today()
-        self.v_from = tk.StringVar(value=str(today - timedelta(days=7)))
-        self.v_to = tk.StringVar(value=str(today))
-        ttk.Label(f2, text="期間").pack(side="left")
-        ttk.Entry(f2, textvariable=self.v_from, width=11).pack(side="left")
-        ttk.Label(f2, text="〜").pack(side="left")
-        ttk.Entry(f2, textvariable=self.v_to, width=11).pack(side="left", padx=(0, 6))
-        self.btn_fetch = ttk.Button(f2, text="サーバーから取得", command=self.fetch, state="disabled")
+        # ---- サーバーから取得 ----
+        lf_fetch = ttk.LabelFrame(r, text="サーバーから取得", padding=6)
+        lf_fetch.pack(fill="x", padx=4, pady=(2, 4))
+        row = ttk.Frame(lf_fetch)
+        row.pack(fill="x")
+        self.btn_fetch = ttk.Button(row, text="新着を取得", command=self.fetch_new, state="disabled")
         self.btn_fetch.pack(side="left")
-        ttk.Button(f2, text="表示更新", command=self.refresh).pack(side="left", padx=4)
+        self.v_sync = tk.StringVar()
+        ttk.Label(row, textvariable=self.v_sync).pack(side="left", padx=8)
         self.v_msg = tk.StringVar(value="未ログイン")
-        ttk.Label(f2, textvariable=self.v_msg).pack(side="left", padx=10)
+        ttk.Label(row, textvariable=self.v_msg, foreground="#555").pack(side="right")
+        self.lk_range = ttk.Label(lf_fetch, text="▸ 期間を指定して取得（過去の分を取り直すとき）",
+                                  foreground="blue", cursor="hand2")
+        self.lk_range.pack(anchor="w", pady=(4, 0))
+        self.lk_range.bind("<Button-1>", lambda e: self.toggle_range())
+        self.f_range = ttk.Frame(lf_fetch)
+        today = date.today()
+        self.v_fetch_from = tk.StringVar(value=str(today - timedelta(days=30)))
+        self.v_fetch_to = tk.StringVar(value=str(today))
+        ttk.Entry(self.f_range, textvariable=self.v_fetch_from, width=11).pack(side="left")
+        ttk.Label(self.f_range, text="〜").pack(side="left")
+        ttk.Entry(self.f_range, textvariable=self.v_fetch_to, width=11).pack(side="left", padx=(0, 6))
+        self.btn_fetch_range = ttk.Button(self.f_range, text="この期間を取得",
+                                          command=self.fetch_custom, state="disabled")
+        self.btn_fetch_range.pack(side="left")
+        ttk.Label(self.f_range, foreground="gray",
+                  text="※ 期間が長いほどサーバーの負荷が増えます").pack(side="left", padx=8)
 
-        # 3段目: 一覧の操作
-        f3 = ttk.Frame(r, padding=4)
+        # ---- 保存済みの一覧（ローカル） ----
+        self.lf_list = ttk.LabelFrame(r, padding=6)
+        self.lf_list.pack(fill="both", expand=True, padx=4, pady=(0, 4))
+        f3 = ttk.Frame(self.lf_list)
         f3.pack(fill="x")
-        ttk.Label(f3, text="選択した行を").pack(side="left")
-        ttk.Button(f3, text="非表示にする", command=lambda: self.set_hidden(True)).pack(side="left", padx=2)
-        ttk.Button(f3, text="表示に戻す", command=lambda: self.set_hidden(False)).pack(side="left", padx=2)
-        self.v_hidden = tk.BooleanVar()
-        ttk.Checkbutton(f3, text="非表示も表示", variable=self.v_hidden,
-                        command=self.refresh).pack(side="left", padx=10)
-        ttk.Label(f3, text="ステータス").pack(side="left")
+        ttk.Label(f3, text="表示期間").pack(side="left")
+        self.v_range = tk.StringVar(value="すべて")
+        rc = ttk.Combobox(f3, textvariable=self.v_range, values=list(DISPLAY_RANGES),
+                          width=10, state="readonly")
+        rc.pack(side="left", padx=(2, 4))
+        rc.bind("<<ComboboxSelected>>", lambda e: self.on_range_change())
+        self.v_from = tk.StringVar(value=str(today - timedelta(days=30)))
+        self.v_to = tk.StringVar(value=str(today))
+        self.ent_from = ttk.Entry(f3, textvariable=self.v_from, width=11, state="disabled")
+        self.ent_from.pack(side="left")
+        ttk.Label(f3, text="〜").pack(side="left")
+        self.ent_to = ttk.Entry(f3, textvariable=self.v_to, width=11, state="disabled")
+        self.ent_to.pack(side="left")
+        for e in (self.ent_from, self.ent_to):
+            e.bind("<Return>", lambda ev: self.refresh())
+        ttk.Label(f3, text="ステータス").pack(side="left", padx=(12, 2))
         self.v_filter = tk.StringVar(value="すべて")
         fc = ttk.Combobox(f3, textvariable=self.v_filter, values=["すべて"] + STATUSES,
                           width=8, state="readonly")
         fc.pack(side="left")
         fc.bind("<<ComboboxSelected>>", lambda e: self.refresh())
-        ttk.Label(f3, foreground="gray",
-                  text="※ 行: Ctrl/Shift+クリックで複数選択　優先度・ステータス・メモ列はダブルクリックで編集、他の列は投稿を開く"
-                       "　見出し: クリックで並べ替え、Shift+クリックで条件を追加"
-                  ).pack(side="left", padx=10)
+        self.v_hidden = tk.BooleanVar()
+        ttk.Checkbutton(f3, text="非表示も表示", variable=self.v_hidden,
+                        command=self.refresh).pack(side="left", padx=10)
+        ttk.Label(f3, text="選択した行を").pack(side="left", padx=(10, 2))
+        ttk.Button(f3, text="非表示にする", command=lambda: self.set_hidden(True)).pack(side="left", padx=2)
+        ttk.Button(f3, text="表示に戻す", command=lambda: self.set_hidden(False)).pack(side="left", padx=2)
+        ttk.Label(self.lf_list, foreground="gray",
+                  text="行: Ctrl/Shift+クリックで複数選択。優先度・ステータス・メモ列はダブルクリックで編集、"
+                       "他の列は投稿を開く。見出し: クリックで並べ替え、Shift+クリックで条件を追加。"
+                       "絞り込みはこのPCのデータだけで行い、サーバーには問い合わせません。"
+                  ).pack(anchor="w", pady=(4, 2))
 
         cols = ("created", "channel", "sender", "priority", "status", "memo", "message")
         widths = [120, 140, 100, 60, 80, 200, 440]
         self.cols = cols
-        self.tree = ttk.Treeview(r, columns=cols, show="headings", selectmode="extended")
+        self.tree = ttk.Treeview(self.lf_list, columns=cols, show="headings", selectmode="extended")
         for c, w in zip(cols, widths):
             self.tree.column(c, width=w, stretch=(c == "message"))
         self.update_headings()
         self.tree.tag_configure("hidden", foreground="gray")
-        self.tree.pack(fill="both", expand=True, padx=4)
+        self.tree.pack(fill="both", expand=True)
         self.tree.bind("<Button-1>", self.on_heading_click, add="+")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<Double-1>", self.on_double)
 
-        self.txt = tk.Text(r, height=6, wrap="word")
-        self.txt.pack(fill="x", padx=4, pady=4)
+        self.txt = tk.Text(self.lf_list, height=6, wrap="word")
+        self.txt.pack(fill="x", pady=(4, 0))
+        self.update_sync_label()
 
     def selected_kind(self) -> str:
         return self.kind_by_name[self.v_kind.get()]
@@ -206,6 +342,45 @@ class App:
         state = "ログイン中" if self.provider else "未ログイン"
         self.root.title(f"{APP_NAME} - {label}（{state}）")
 
+    def toggle_range(self):
+        if self.f_range.winfo_ismapped():
+            self.f_range.pack_forget()
+            self.lk_range.config(text="▸ 期間を指定して取得（過去の分を取り直すとき）")
+        else:
+            self.f_range.pack(anchor="w", pady=(4, 0))
+            self.lk_range.config(text="▾ 期間を指定して取得（過去の分を取り直すとき）")
+
+    def update_sync_label(self):
+        sync = self.store.sync
+        if sync.get("until"):
+            self.v_sync.set(f"前回の取得: {sync['last_at'][:16]}（{sync['until']} まで取得済み。"
+                            f"次は {sync['until']} 以降だけを取得します）")
+        elif self.store.account:
+            self.v_sync.set(f"まだ取得していません（初回は直近{INITIAL_FETCH_DAYS}日分を取得します）")
+        else:
+            self.v_sync.set("ログインすると取得できます")
+
+    def update_fetch_buttons(self):
+        left = int(self.cooldown_until - time.monotonic())
+        ok = self.provider is not None and not self.fetching and left <= 0
+        st = "normal" if ok else "disabled"
+        self.btn_fetch.config(state=st,
+                              text=f"新着を取得（あと{left}秒）" if left > 0 else "新着を取得")
+        self.btn_fetch_range.config(state=st)
+        if left > 0 and not self._tick:   # 残り秒数の表示を1秒ごとに更新（1本だけ）
+            self._tick = True
+
+            def tick():
+                self._tick = False
+                self.update_fetch_buttons()
+            self.root.after(1000, tick)
+
+    def on_range_change(self):
+        custom = DISPLAY_RANGES[self.v_range.get()] == "custom"
+        for e in (self.ent_from, self.ent_to):
+            e.config(state="normal" if custom else "disabled")
+        self.refresh()
+
     # ---- 共通 ----
     def run_bg(self, fn, done):
         """通信は別スレッドで行い、結果を画面スレッドに戻す"""
@@ -223,12 +398,15 @@ class App:
             self.after_logout("未ログイン")
         messagebox.showerror(title, str(err), parent=self.root)
 
-    def period(self):
+    def parse_period(self, v_from: tk.StringVar, v_to: tk.StringVar):
         try:
-            d1 = datetime.strptime(self.v_from.get(), "%Y-%m-%d").date()
-            d2 = datetime.strptime(self.v_to.get(), "%Y-%m-%d").date()
+            d1 = datetime.strptime(v_from.get(), "%Y-%m-%d").date()
+            d2 = datetime.strptime(v_to.get(), "%Y-%m-%d").date()
         except ValueError:
             messagebox.showerror("期間", "YYYY-MM-DD で入力してください", parent=self.root)
+            return None
+        if d1 > d2:
+            messagebox.showerror("期間", "開始日が終了日より後になっています", parent=self.root)
             return None
         return d1, d2
 
@@ -257,10 +435,11 @@ class App:
             self.store.save()
             if before != self.store.current:
                 self.posts.clear()
-            self.btn_fetch.config(state="normal")
             self.btn_logout.config(state="normal")
             self.v_msg.set(f"ログイン中: {prov.account_label}")
             self.update_title()
+            self.update_sync_label()
+            self.update_fetch_buttons()
             self.refresh()
         self.run_bg(lambda: prov.login(values), done)
 
@@ -273,10 +452,10 @@ class App:
     def after_logout(self, msg: str):
         self.posts.clear()            # メモリ上の本文を消す
         self.txt.delete("1.0", "end")
-        self.btn_fetch.config(state="disabled")
         self.btn_logout.config(state="disabled")
         self.v_msg.set(msg)
         self.update_title()
+        self.update_fetch_buttons()
         self.render(self.shown)
 
     def fill_account_menu(self):
@@ -302,37 +481,70 @@ class App:
         self.build_login_fields()
         self.posts.clear()
         self.update_title()
+        self.update_sync_label()
         self.v_msg.set("アカウントを切り替えました。ログインすると本文を表示します")
         self.refresh()
 
-    # ---- 取得 ----
-    def fetch(self):
-        p = self.period()
-        if not p or not self.provider:
+    # ---- 取得（サーバーへの問い合わせは、ここと本文の表示だけ） ----
+    def fetch_new(self):
+        """前回取得した日（その日も含む）から今日までだけを取得する"""
+        today = date.today()
+        until = self.store.sync.get("until")
+        d1 = date.fromisoformat(until) if until else today - timedelta(days=INITIAL_FETCH_DAYS - 1)
+        self.fetch_range(min(d1, today), today, mark=True)
+
+    def fetch_custom(self):
+        p = self.parse_period(self.v_fetch_from, self.v_fetch_to)
+        if p:
+            self.fetch_range(*p, mark=False)
+
+    def fetch_range(self, d1: date, d2: date, mark: bool):
+        if not self.provider or self.fetching:
             return
         prov = self.provider
-        self.btn_fetch.config(state="disabled")
-        self.v_msg.set("取得中…")
+        self.fetching = True
+        self.update_fetch_buttons()
+        self.v_msg.set(f"取得中…（{d1} 〜 {d2}）")
 
         def done(hits, err):
-            self.btn_fetch.config(state="normal" if self.provider else "disabled")
+            self.fetching = False
+            self.cooldown_until = time.monotonic() + FETCH_COOLDOWN_SEC  # 連続取得を防ぐ
+            self.update_fetch_buttons()
             if err:
                 self.handle_error("取得失敗", err)
                 return
             new = sum(self.store.add_post(h["post_id"], h["team_id"], h["channel_id"],
                                           h["create_at"]) for h in hits)
+            if mark:
+                self.store.mark_synced(d2)
             self.store.save()
-            self.v_msg.set(f"ヒット {len(hits)} 件 / 新規 {new} 件")
+            self.update_sync_label()
+            self.v_msg.set(f"{d1} 〜 {d2}: ヒット {len(hits)} 件 / 新規 {new} 件")
             self.refresh()
-        self.run_bg(lambda: prov.search_mentions(*p), done)
+        self.run_bg(lambda: prov.search_mentions(d1, d2), done)
 
     # ---- 表示 ----
+    def display_range_ms(self) -> tuple[int, int] | None:
+        rng = DISPLAY_RANGES[self.v_range.get()]
+        if rng is None:
+            return 0, 2**62
+        if rng == "custom":
+            p = self.parse_period(self.v_from, self.v_to)
+            if not p:
+                return None
+            d1, d2 = p
+        else:
+            d2 = date.today()
+            d1 = d2 - timedelta(days=rng - 1)
+        return (int(datetime.combine(d1, dtime.min).timestamp() * 1000),
+                int(datetime.combine(d2, dtime.max).timestamp() * 1000))
+
     def refresh(self):
-        p = self.period()
-        if not p:
+        """保存済みのデータで一覧を作り直す。本文は、未取得の表示行の分だけサーバーから取る"""
+        rng = self.display_range_ms()
+        if not rng:
             return
-        ms1 = int(datetime.combine(p[0], dtime.min).timestamp() * 1000)
-        ms2 = int(datetime.combine(p[1], dtime.max).timestamp() * 1000)
+        ms1, ms2 = rng
         flt = self.v_filter.get()
         ids = self.store.query(ms1, ms2, include_hidden=self.v_hidden.get(),
                                status=None if flt == "すべて" else flt)
@@ -365,6 +577,8 @@ class App:
                                      it.get("priority", ""), it["status"], it["memo"],
                                      self.body(pid).replace("\n", " ")[:150]))
         self.shown = ids
+        self.lf_list.config(text=f"保存済みの一覧（このPCに暗号化して保存：全{len(self.store.items)}件"
+                                 f" / 表示 {len(ids)}件）")
         keep = [s for s in sel if self.tree.exists(s)]
         if keep:
             self.tree.selection_set(keep)
@@ -568,6 +782,9 @@ class App:
             return
         self.locked = False
         self.touch()
+        self.build_login_fields()          # 初期化された場合に備えて作り直す
+        self.update_title()
+        self.update_sync_label()
         self.root.deiconify()
         self.v_msg.set("ロックを解除しました。ログインすると本文を表示します")
         self.refresh()
@@ -579,6 +796,25 @@ class App:
             self.store.settings.update(res)
             self.store.save()
             self.touch()
+
+    def make_recovery_code(self):
+        if self.store.has_recovery and not messagebox.askyesno(
+                "バックアップコードの作り直し",
+                "新しいコードを作ると、今のバックアップコードは使えなくなります。続けますか？",
+                parent=self.root):
+            return
+        RecoveryCodeDialog(self.root, self.store.create_recovery_code()).show()
+
+    def delete_recovery_code(self):
+        if not self.store.has_recovery:
+            messagebox.showinfo("バックアップコード", "バックアップコードは作られていません", parent=self.root)
+            return
+        if messagebox.askyesno(
+                "バックアップコードの削除",
+                "削除すると、パスワードを忘れたときは初期化するしかなくなります。削除しますか？",
+                parent=self.root):
+            self.store.remove_recovery_code()
+            messagebox.showinfo("バックアップコード", "削除しました", parent=self.root)
 
     def change_password(self):
         pw = PasswordDialog(self.root, "パスワードの変更",
@@ -652,15 +888,20 @@ class App:
   ※ 投稿の本文・送信者名・チャンネル名は保存しません（表示のたびにサーバーから取得し、メモリにだけ置きます）
   ※ 接続先のパスワードとセッション情報は保存しません
 
-■ 暗号化の方式
-  ・鍵の生成 : アプリ用パスワード + ランダムなソルト（16バイト）から scrypt（N={SCRYPT_N}, r={SCRYPT_R}, p={SCRYPT_P}）で256ビット鍵を生成
-  ・暗号化   : AES-256-GCM（改ざんの検知を含む）。保存のたびに新しいノンスを使用
+■ 暗号化の方式（エンベロープ暗号化）
+  ・データはランダムな「データ用の鍵」（256ビット）で、AES-256-GCM により暗号化します（改ざんの検知を含む）
+  ・データ用の鍵は、アプリ用パスワードから作った鍵で包んで保存します
+    バックアップコードを作った場合は、コードから作った鍵でも包んで保存します
+  ・パスワードやコードから鍵を作るときは、ランダムなソルト（16バイト）と scrypt（N={SCRYPT_N}, r={SCRYPT_R}, p={SCRYPT_P}）を使います
   ・鍵はメモリにだけ置き、アプリの終了時に破棄します
-  ・管理者を含め、アプリ用パスワードを知らない人は復号できません
+  ・管理者を含め、アプリ用パスワードもバックアップコードも知らない人は復号できません
+  ・バックアップコード: {"作成済み" if self.store.has_recovery else "未作成（「ファイル」メニューで作れます）"}
 
 ■ パスワードを忘れた場合
-  復旧はできません。データファイルを削除して起動すると、初期設定からやり直せます。
-  失われるのは優先度・ステータス・メモだけで、投稿はサーバーから再取得できます。
+  ロック解除の画面の「パスワードを忘れた場合」から操作します。
+  ・バックアップコードがある場合: コードを入力すると、データを残したまま新しいパスワードを設定できます
+  ・ない場合: 初期化します。今のデータファイルは削除せず「.日時.old」という名前で残します
+    失われるのは優先度・ステータス・メモだけで、投稿はサーバーから取得し直せます
 
 ■ CSV書き出しについて
   書き出したCSVは暗号化されません。本文を含むため、取り扱いに注意してください。
